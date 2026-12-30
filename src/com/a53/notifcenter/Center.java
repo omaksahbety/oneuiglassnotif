@@ -1,16 +1,16 @@
 package com.a53.notifcenter;
 
+import android.animation.ValueAnimator;
 import android.app.Notification;
 import android.content.Context;
-import android.graphics.Color;
+import android.graphics.*;
 import android.graphics.drawable.Drawable;
-import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.Icon;
 import android.service.notification.StatusBarNotification;
 import android.text.TextUtils;
-import android.text.format.DateFormat;
-import android.view.Gravity;
-import android.view.MotionEvent;
-import android.view.View;
+import android.text.format.DateUtils;
+import android.view.*;
+import android.view.animation.DecelerateInterpolator;
 import android.widget.*;
 import de.robv.android.xposed.XSharedPreferences;
 import de.robv.android.xposed.XposedBridge;
@@ -22,48 +22,126 @@ class Center extends FrameLayout {
     private final ScrollView scroll;
     private final TextClock date, time;
     private final Set<String> spread = new HashSet<>();
-    private float downX, downY;
+    private final Icons icons = new Icons();
+    final Backdrop backdrop = new Backdrop();
+    boolean busy; // a card gesture is running: do not rebuild the list under it
+    private boolean pending;
+
+    // page position: 0 = fully above the screen, 1 = fully open
+    private float progress;
+    private boolean following, closing, wanted;
+    private final Spring spring;
+
+    private float downX, downY, startProgress;
+    private boolean dragging;
+    private VelocityTracker tracker;
 
     Center(Context c, XSharedPreferences p) {
         super(c);
         prefs = p;
         setClickable(true);
+        setWillNotDraw(false);
+        setClipToOutline(true);
+        setOutlineProvider(new ViewOutlineProvider() {
+            @Override public void getOutline(View v, Outline o) {
+                int r = progress >= 0.999f ? 0 : dp(44);
+                o.setRoundRect(0, -r, v.getWidth(), v.getHeight(), r);
+            }
+        });
+        spring = new Spring(new Spring.Listener() {
+            public void value(float v) { place(v); }
+            public void end(float v) {
+                if (v > 0) return;
+                setVisibility(GONE);
+                if (wanted && closing) collapse();
+            }
+        });
+
         LinearLayout col = new LinearLayout(c);
         col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(dp(16), dp(48), dp(16), dp(24));
-
-        date = clock(18, "EEE d MMMM", "EEE d MMMM");
-        time = clock(96, "h:mm", "HH:mm");
+        col.setPadding(dp(14), dp(44), dp(14), 0);
+        date = clock(19, "EEE d MMMM", "EEE d MMMM");
+        time = clock(92, "h:mm", "HH:mm");
         col.addView(date);
         col.addView(time);
 
         LinearLayout header = new LinearLayout(c);
         header.setGravity(Gravity.CENTER_VERTICAL);
         header.setPadding(dp(8), dp(12), 0, dp(12));
-        TextView title = text("Notification center", 22, true, 1);
-        header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-        TextView clear = text("\u2715", 16, false, 1);
+        header.addView(text("Notification center", 22, true, 1), new LinearLayout.LayoutParams(0, -2, 1));
+        Card clear = new Card(c, this);
         clear.setGravity(Gravity.CENTER);
-        clear.setBackground(glass(dp(18)));
+        clear.addView(text("\u2715", 15, true, 1));
         clear.setOnClickListener(v -> {
             if (Hook.listener != null) Hook.listener.cancelAllNotifications();
         });
-        header.addView(clear, new LinearLayout.LayoutParams(dp(36), dp(36)));
+        header.addView(clear, new LinearLayout.LayoutParams(dp(38), dp(38)));
         col.addView(header);
 
         list = new LinearLayout(c);
         list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(0, 0, 0, dp(64));
         scroll = new ScrollView(c);
+        scroll.setVerticalScrollBarEnabled(false);
         scroll.addView(list);
+        scroll.setOnScrollChangeListener((v, a, b, d, e) -> redrawGlass(list));
         col.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         addView(col, new LayoutParams(-1, -1));
     }
 
     int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
 
-    void open() {
+    int pref(String key) { return prefs.getInt(key, Prefs.def(key)); }
+
+    private float screen() { return getResources().getDisplayMetrics().heightPixels; }
+
+    private void place(float p) {
+        progress = Math.max(0f, Math.min(1f, p));
+        int h = getHeight() > 0 ? getHeight() : (int) screen();
+        setTranslationY((progress - 1f) * h);
+        invalidateOutline();
+    }
+
+    /** The stock panel opened or closed. */
+    void setWanted(boolean want) {
+        if (want == wanted) return;
+        wanted = want;
+        if (want) {
+            closing = false;
+            if (getVisibility() != VISIBLE || progress <= 0) prepare();
+            setVisibility(VISIBLE);
+            if (!following) spring.start(progress, 1f, 0);
+        } else {
+            following = false;
+            if (!closing) { closing = true; spring.start(progress, 0f, 0); }
+        }
+    }
+
+    /** Finger positions from a swipe that began on the status bar. */
+    void finger(float rawY, int action, float velocity) {
+        boolean end = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL;
+        if (!wanted) { if (end) following = false; return; }
+        float p = rawY / screen();
+        if (!end) {
+            following = true;
+            spring.stop();
+            place(p);
+        } else if (following) {
+            following = false;
+            float v = velocity / screen();
+            boolean open = v > 0.4f || (v > -0.4f && p > 0.3f);
+            closing = !open;
+            spring.start(progress, open ? 1f : 0f, v);
+        }
+    }
+
+    private void prepare() {
+        place(0);
         spread.clear();
-        setBackgroundColor(Color.argb(prefs.getInt("dim", 35) * 255 / 100, 0, 0, 0));
+        busy = pending = false;
+        prefs.reload();
+        backdrop.load(getContext(), getResources().getDisplayMetrics().widthPixels, (int) screen(), pref("blur"));
+        icons.use(getContext(), prefs.getString("iconpack", ""));
         int v = prefs.getBoolean("clock", true) ? VISIBLE : GONE;
         date.setVisibility(v);
         time.setVisibility(v);
@@ -71,7 +149,47 @@ class Center extends FrameLayout {
         refresh();
     }
 
+    @Override
+    protected void onDraw(Canvas c) {
+        if (backdrop.sharp == null) return;
+        c.drawBitmap(backdrop.sharp, null, new Rect(0, 0, getWidth(), getHeight()), new Paint(Paint.FILTER_BITMAP_FLAG));
+        c.drawColor(Color.argb(pref("dim") * 255 / 100, 0, 0, 0));
+    }
+
+    private static void redrawGlass(ViewGroup g) {
+        for (int i = 0; i < g.getChildCount(); i++) g.getChildAt(i).invalidate();
+    }
+
+    void gestureDone() {
+        busy = false;
+        if (pending) { pending = false; refresh(); }
+    }
+
+    /** Collapse the swiped row so the rest slide up, then clear it. */
+    void remove(Card card, Runnable clear) {
+        ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) card.getLayoutParams();
+        int height = card.getHeight(), margin = lp.bottomMargin;
+        card.setVisibility(INVISIBLE);
+        ValueAnimator a = ValueAnimator.ofFloat(1f, 0f);
+        a.setDuration(220);
+        a.setInterpolator(new DecelerateInterpolator(1.6f));
+        a.addUpdateListener(v -> {
+            float f = (float) v.getAnimatedValue();
+            lp.height = Math.max(1, Math.round(height * f));
+            lp.bottomMargin = Math.round(margin * f);
+            card.requestLayout();
+            redrawGlass(list);
+            if (f == 0f) {
+                list.removeView(card);
+                clear.run();
+                gestureDone();
+            }
+        });
+        a.start();
+    }
+
     void refresh() {
+        if (busy) { pending = true; return; }
         list.removeAllViews();
         if (Hook.listener == null) return;
         try {
@@ -82,7 +200,7 @@ class Center extends FrameLayout {
             Map<String, List<StatusBarNotification>> groups = new LinkedHashMap<>();
             for (StatusBarNotification n : all) {
                 if ((n.getNotification().flags & Notification.FLAG_GROUP_SUMMARY) != 0) continue;
-                if (title(n).length() == 0 && body(n).length() == 0) continue;
+                if (extra(n, Notification.EXTRA_TITLE).length() == 0 && extra(n, Notification.EXTRA_TEXT).length() == 0) continue;
                 groups.computeIfAbsent(stack ? n.getPackageName() : n.getKey(), k -> new ArrayList<>()).add(n);
             }
             for (Map.Entry<String, List<StatusBarNotification>> g : groups.entrySet()) {
@@ -96,39 +214,50 @@ class Center extends FrameLayout {
         } catch (Throwable t) { XposedBridge.log(t); }
     }
 
-    private static CharSequence title(StatusBarNotification n) {
-        CharSequence s = n.getNotification().extras.getCharSequence(Notification.EXTRA_TITLE);
-        return s == null ? "" : s;
-    }
-
-    private static CharSequence body(StatusBarNotification n) {
-        CharSequence s = n.getNotification().extras.getCharSequence(Notification.EXTRA_TEXT);
+    private static CharSequence extra(StatusBarNotification n, String key) {
+        CharSequence s = n.getNotification().extras.getCharSequence(key);
         return s == null ? "" : s;
     }
 
     private void card(StatusBarNotification n, String group, int hidden) {
-        LinearLayout card = new LinearLayout(getContext());
+        Context c = getContext();
+        Card card = new Card(c, this);
         card.setGravity(Gravity.CENTER_VERTICAL);
-        card.setPadding(dp(14), dp(14), dp(14), dp(14));
-        card.setBackground(glass(dp(24)));
+        card.setPadding(dp(16), dp(14), dp(16), dp(14));
 
-        ImageView icon = new ImageView(getContext());
-        try {
-            Drawable d = getContext().getPackageManager().getApplicationIcon(n.getPackageName());
-            icon.setImageDrawable(d);
-        } catch (Exception e) {
-            icon.setImageDrawable(n.getNotification().getSmallIcon().loadDrawable(getContext()));
+        // contact picture with the app icon as a badge, like iOS
+        FrameLayout pic = new FrameLayout(c);
+        Drawable app = icons.get(c, n.getPackageName());
+        Icon large = n.getNotification().getLargeIcon();
+        Drawable avatar = large == null ? null : large.loadDrawable(c);
+        ImageView main = new ImageView(c);
+        main.setImageDrawable(avatar != null ? avatar : app);
+        if (avatar != null) {
+            main.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            main.setClipToOutline(true);
+            main.setOutlineProvider(new ViewOutlineProvider() {
+                @Override public void getOutline(View v, Outline o) { o.setOval(0, 0, v.getWidth(), v.getHeight()); }
+            });
         }
-        card.addView(icon, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        pic.addView(main, new LayoutParams(dp(40), dp(40)));
+        if (avatar != null) {
+            ImageView badge = new ImageView(c);
+            badge.setImageDrawable(app);
+            pic.addView(badge, new LayoutParams(dp(19), dp(19), Gravity.BOTTOM | Gravity.END));
+        }
+        card.addView(pic, new LinearLayout.LayoutParams(dp(44), dp(44)));
 
-        LinearLayout texts = new LinearLayout(getContext());
+        LinearLayout texts = new LinearLayout(c);
         texts.setOrientation(LinearLayout.VERTICAL);
-        texts.setPadding(dp(12), 0, 0, 0);
-        LinearLayout top = new LinearLayout(getContext());
-        top.addView(text(title(n), 15, true, 1), new LinearLayout.LayoutParams(0, -2, 1));
-        top.addView(text(DateFormat.getTimeFormat(getContext()).format(new Date(n.getPostTime())), 12, false, 1));
+        texts.setPadding(dp(10), 0, 0, 0);
+        LinearLayout top = new LinearLayout(c);
+        top.addView(text(extra(n, Notification.EXTRA_TITLE), 15, true, 1), new LinearLayout.LayoutParams(0, -2, 1));
+        TextView when = text(DateUtils.getRelativeTimeSpanString(n.getPostTime(), System.currentTimeMillis(),
+                DateUtils.MINUTE_IN_MILLIS, DateUtils.FORMAT_ABBREV_RELATIVE), 12, false, 1);
+        when.setAlpha(0.7f);
+        top.addView(when);
         texts.addView(top);
-        texts.addView(text(body(n), 14, false, 4));
+        texts.addView(text(extra(n, Notification.EXTRA_TEXT), 14, false, 4));
         if (hidden > 0) texts.addView(text("+" + hidden + " more", 12, true, 1));
         card.addView(texts, new LinearLayout.LayoutParams(0, -2, 1));
 
@@ -141,56 +270,62 @@ class Center extends FrameLayout {
                 }
             } catch (Exception e) { XposedBridge.log(e); }
         });
-        card.setOnTouchListener(new OnTouchListener() {
-            float x, y;
-            boolean swiping;
-            @Override public boolean onTouch(View v, MotionEvent e) {
-                float dx = e.getRawX() - x;
-                switch (e.getActionMasked()) {
-                    case MotionEvent.ACTION_DOWN:
-                        x = e.getRawX(); y = e.getRawY(); swiping = false;
-                        return false;
-                    case MotionEvent.ACTION_MOVE:
-                        if (!swiping && Math.abs(dx) > dp(16) && Math.abs(dx) > Math.abs(e.getRawY() - y)) {
-                            swiping = true;
-                            v.setPressed(false);
-                            v.getParent().requestDisallowInterceptTouchEvent(true);
-                        }
-                        if (swiping) v.setTranslationX(dx);
-                        return swiping;
-                    case MotionEvent.ACTION_UP:
-                        if (!swiping) return false;
-                        if (Math.abs(dx) > v.getWidth() / 3f && n.isClearable() && Hook.listener != null) {
-                            Hook.listener.cancelNotification(n.getKey());
-                            v.setVisibility(GONE);
-                        } else v.animate().translationX(0);
-                        return true;
-                    default:
-                        v.animate().translationX(0);
-                        return false;
-                }
-            }
-        });
+        if (n.isClearable()) card.dismiss = () -> {
+            if (Hook.listener != null) Hook.listener.cancelNotification(n.getKey());
+        };
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-        lp.bottomMargin = dp(10);
+        lp.bottomMargin = dp(8);
         list.addView(card, lp);
     }
 
-    // swipe up from the end of the list closes the panel
-    @Override
-    public boolean dispatchTouchEvent(MotionEvent e) {
+    // swipe up from the bottom edge, or past the end of the list, to leave
+    private boolean exitGesture(MotionEvent e) {
         if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
-            downX = e.getRawX();
-            downY = e.getRawY();
-            getParent().requestDisallowInterceptTouchEvent(true);
+            downX = e.getRawX(); downY = e.getRawY(); dragging = false;
+            startProgress = progress;
+            if (tracker == null) tracker = VelocityTracker.obtain(); else tracker.clear();
         }
-        boolean atEnd = !scroll.canScrollVertically(1);
-        super.dispatchTouchEvent(e);
-        if (e.getActionMasked() == MotionEvent.ACTION_UP) {
+        MotionEvent raw = MotionEvent.obtain(e);
+        raw.setLocation(e.getRawX(), e.getRawY());
+        tracker.addMovement(raw);
+        raw.recycle();
+        if (!dragging && !busy && e.getActionMasked() == MotionEvent.ACTION_MOVE) {
             float up = downY - e.getRawY();
-            if (atEnd && up > dp(120) && up > Math.abs(e.getRawX() - downX)) collapse();
+            boolean allowed = downY > screen() - dp(170) || !scroll.canScrollVertically(1);
+            if (allowed && up > dp(10) && up > Math.abs(e.getRawX() - downX)) {
+                dragging = true;
+                downY = e.getRawY();
+                spring.stop();
+            }
+        }
+        return dragging;
+    }
+
+    @Override
+    public boolean onInterceptTouchEvent(MotionEvent e) {
+        return exitGesture(e);
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent e) {
+        int action = e.getActionMasked();
+        if (action != MotionEvent.ACTION_DOWN) exitGesture(e);
+        if (!dragging) return true;
+        place(startProgress + (e.getRawY() - downY) / screen());
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            dragging = false;
+            tracker.computeCurrentVelocity(1000);
+            float v = tracker.getYVelocity() / screen();
+            closing = action == MotionEvent.ACTION_UP && (v < -0.45f || (v < 0.45f && progress < 0.7f));
+            spring.start(progress, closing ? 0f : 1f, v);
         }
         return true;
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent e) {
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN) getParent().requestDisallowInterceptTouchEvent(true);
+        return super.dispatchTouchEvent(e);
     }
 
     private void collapse() {
@@ -200,23 +335,15 @@ class Center extends FrameLayout {
         } catch (Exception e) { XposedBridge.log(e); }
     }
 
-    private GradientDrawable glass(int radius) {
-        int a = prefs.getInt("card", 22) * 255 / 100;
-        GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                new int[]{Color.argb(Math.min(255, a + 25), 255, 255, 255), Color.argb(a, 255, 255, 255)});
-        g.setCornerRadius(radius);
-        g.setStroke(Math.max(1, dp(1)), Color.argb(90, 255, 255, 255));
-        return g;
-    }
-
     private TextView text(CharSequence s, int sp, boolean bold, int lines) {
         TextView t = new TextView(getContext());
         t.setText(s);
         t.setTextSize(sp);
         t.setTextColor(Color.WHITE);
+        t.setShadowLayer(6, 0, 1, 0x66000000);
         t.setMaxLines(lines);
         t.setEllipsize(TextUtils.TruncateAt.END);
-        if (bold) t.setTypeface(null, 1);
+        if (bold) t.setTypeface(null, Typeface.BOLD);
         return t;
     }
 
@@ -225,7 +352,7 @@ class Center extends FrameLayout {
         t.setFormat12Hour(f12);
         t.setFormat24Hour(f24);
         t.setTextSize(sp);
-        t.setTextColor(Color.argb(220, 255, 255, 255));
+        t.setTextColor(Color.argb(225, 255, 255, 255));
         t.setGravity(Gravity.CENTER_HORIZONTAL);
         return t;
     }

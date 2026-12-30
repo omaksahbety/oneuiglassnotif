@@ -1,6 +1,8 @@
 package com.a53.notifcenter;
 
 import android.service.notification.NotificationListenerService;
+import android.view.MotionEvent;
+import android.view.VelocityTracker;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
@@ -11,8 +13,8 @@ public class Hook implements IXposedHookLoadPackage {
     static NotificationListenerService listener;
     private Center center;
     private XSharedPreferences prefs;
-    private boolean showing, failed;
-    private float lastFraction = -1;
+    private boolean failed;
+    private VelocityTracker tracker;
     private Object split; // One UI's separate notification / quick panel helper
 
     @Override
@@ -25,7 +27,7 @@ public class Hook implements IXposedHookLoadPackage {
         XC_MethodHook notif = new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam m) {
                 listener = (NotificationListenerService) m.thisObject;
-                if (center != null) center.post(() -> { if (showing) center.refresh(); });
+                if (center != null) center.post(() -> { if (center.getVisibility() == View.VISIBLE) center.refresh(); });
             }
         };
         for (String n : new String[]{"onListenerConnected", "onNotificationPosted", "onNotificationRemoved"}) {
@@ -33,6 +35,16 @@ public class Hook implements IXposedHookLoadPackage {
                 XposedBridge.hookAllMethods(XposedHelpers.findClass(base + "statusbar.NotificationListener", p.classLoader), n, notif);
             } catch (Throwable t) { XposedBridge.log(t); }
         }
+
+        // Follow the finger itself for swipes that start on the status bar.
+        try {
+            XposedBridge.hookAllMethods(XposedHelpers.findClass(base + "statusbar.phone.PhoneStatusBarView", p.classLoader),
+                    "onTouchEvent", new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam m) {
+                    try { touch((MotionEvent) m.args[0]); } catch (Throwable t) { XposedBridge.log(t); }
+                }
+            });
+        } catch (Throwable t) { XposedBridge.log(t); }
 
         try {
             XposedBridge.hookAllConstructors(XposedHelpers.findClass(base + "shade.SecPanelSplitHelper", p.classLoader), new XC_MethodHook() {
@@ -70,6 +82,20 @@ public class Hook implements IXposedHookLoadPackage {
         } catch (Throwable t) { XposedBridge.log(t); }
     }
 
+    private void touch(MotionEvent e) {
+        if (center == null) return;
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN || tracker == null) {
+            if (tracker == null) tracker = VelocityTracker.obtain(); else tracker.clear();
+        }
+        MotionEvent raw = MotionEvent.obtain(e);
+        raw.setLocation(e.getRawX(), e.getRawY());
+        tracker.addMovement(raw);
+        raw.recycle();
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN) return;
+        tracker.computeCurrentVelocity(1000);
+        center.finger(e.getRawY(), e.getActionMasked(), tracker.getYVelocity());
+    }
+
     private void update(Object controller) {
         View panel = (View) XposedHelpers.getObjectField(controller, "mView");
         float fraction = XposedHelpers.getFloatField(controller, "mExpandedFraction");
@@ -79,29 +105,26 @@ public class Hook implements IXposedHookLoadPackage {
         boolean splitOn = split != null && (Boolean) XposedHelpers.callMethod(split, "isEnabled");
         boolean qsOpen = splitOn ? (Boolean) XposedHelpers.callMethod(split, "isQSState")
                 : (Boolean) XposedHelpers.callMethod(qs, "getExpanded");
-        if (!showing) prefs.reload();
         // 0 = unlocked shade; lock screen keeps the stock layout
-        boolean want = prefs.getBoolean("enabled", true) && barState == 0 && !qsOpen && fraction > 0.01f;
+        boolean want = prefs.getBoolean("enabled", true) && barState == 0 && !qsOpen && fraction > 0.001f;
 
-        if (want == showing && fraction == lastFraction) return;
-        lastFraction = fraction;
-        XposedBridge.log("NotifCenter: show=" + want + " fraction=" + fraction + " bar=" + barState + " qs=" + qsOpen + " split=" + splitOn);
+        ViewGroup root = (ViewGroup) panel.getRootView();
+        if (center == null || (center.getParent() != null && center.getParent() != root)) {
+            // created up front so the first swipe can already be followed
+            center = new Center(root.getContext(), prefs);
+            center.setVisibility(View.GONE);
+            ViewGroup.LayoutParams lp = new ViewGroup.LayoutParams(-1, -1);
+            root.post(() -> { if (center.getParent() == null) root.addView(center, lp); });
+            return;
+        }
+        if (center.getParent() == null) return;
+        center.setWanted(want);
 
-        if (want) {
-            ViewGroup root = (ViewGroup) panel.getRootView();
-            if (center == null || center.getParent() != root) {
-                center = new Center(root.getContext(), prefs);
-                root.addView(center, new ViewGroup.LayoutParams(-1, -1));
-            }
-            if (!showing) { showing = true; center.open(); }
-            center.setVisibility(View.VISIBLE);
-            center.setAlpha(Math.min(1f, fraction * 1.5f));
-            center.setTranslationY((fraction - 1f) * center.dp(80));
-            panel.setTransitionAlpha(0f);
-        } else {
-            showing = false;
-            if (center != null) center.setVisibility(View.GONE);
-            panel.setTransitionAlpha(1f);
+        // hide every stock layer (not just the panel view) so nothing shows through
+        float alpha = center.getVisibility() == View.VISIBLE ? 0f : 1f;
+        for (int i = 0; i < root.getChildCount(); i++) {
+            View child = root.getChildAt(i);
+            if (child != center && !child.getClass().getSimpleName().contains("Scrim")) child.setTransitionAlpha(alpha);
         }
     }
 }
