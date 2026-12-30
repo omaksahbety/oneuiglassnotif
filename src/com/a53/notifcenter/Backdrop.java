@@ -10,12 +10,17 @@ import de.robv.android.xposed.XposedBridge;
 final class Backdrop {
     static final int SCALE = 4;
     Bitmap sharp, soft;
+    private String key = "";
 
     @SuppressWarnings({"deprecation", "MissingPermission"})
     void load(Context c, int w, int h, int blur) {
         Drawable d = null;
         try {
             WallpaperManager wm = WallpaperManager.getInstance(c);
+            String now = wm.getWallpaperId(WallpaperManager.FLAG_LOCK) + "/" + wm.getWallpaperId(WallpaperManager.FLAG_SYSTEM)
+                    + "/" + w + "x" + h + "/" + blur;
+            if (sharp != null && now.equals(key)) return;
+            key = now;
             d = wm.getDrawable(WallpaperManager.FLAG_LOCK);
             if (d == null) d = wm.getDrawable();
         } catch (Throwable t) { XposedBridge.log(t); }

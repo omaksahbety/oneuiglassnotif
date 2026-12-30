@@ -1,5 +1,7 @@
 package com.a53.notifcenter;
 
+import android.content.Context;
+import android.content.SharedPreferences;
 import android.service.notification.NotificationListenerService;
 import android.view.MotionEvent;
 import android.view.VelocityTracker;
@@ -13,7 +15,9 @@ public class Hook implements IXposedHookLoadPackage {
     static NotificationListenerService listener;
     private Center center;
     private XSharedPreferences prefs;
-    private boolean failed;
+    private static Hook instance;
+    private boolean stockOnly; // failsafe: leave One UI's panel alone until SystemUI restarts
+    private ViewGroup shadeRoot;
     private VelocityTracker tracker;
     private Object split; // One UI's separate notification / quick panel helper
 
@@ -21,6 +25,7 @@ public class Hook implements IXposedHookLoadPackage {
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam p) {
         if (!p.packageName.equals("com.android.systemui")) return;
         XposedBridge.log("NotifCenter: loaded in SystemUI");
+        instance = this;
         prefs = new XSharedPreferences("com.a53.notifcenter", "settings");
         String base = "com.android.systemui.";
 
@@ -68,8 +73,10 @@ public class Hook implements IXposedHookLoadPackage {
         try {
             View panel = (View) XposedHelpers.getObjectField(controller, "mView");
             ViewTreeObserver.OnPreDrawListener frame = () -> {
+                if (stockOnly) return true;
                 try { update(controller); } catch (Throwable t) {
-                    if (!failed) { failed = true; XposedBridge.log(t); }
+                    XposedBridge.log(t);
+                    useStock("update failed");
                 }
                 return true;
             };
@@ -82,8 +89,28 @@ public class Hook implements IXposedHookLoadPackage {
         } catch (Throwable t) { XposedBridge.log(t); }
     }
 
+    static void useStock(String why) {
+        Hook h = instance;
+        if (h == null || h.stockOnly) return;
+        h.stockOnly = true;
+        XposedBridge.log("NotifCenter: FAILSAFE, stock panel restored (" + why + ")");
+        if (h.center != null) h.center.setVisibility(View.GONE);
+        if (h.shadeRoot == null) return;
+        for (int i = 0; i < h.shadeRoot.getChildCount(); i++) h.shadeRoot.getChildAt(i).setTransitionAlpha(1f);
+    }
+
+    /** Third SystemUI start within two minutes of the first: assume a crash loop and stay out. */
+    private void crashGuard(Context c) {
+        SharedPreferences s = c.createDeviceProtectedStorageContext().getSharedPreferences("notifcenter_guard", 0);
+        long now = System.currentTimeMillis();
+        long first = s.getLong("first", 0);
+        int count = now - first < 120_000 ? s.getInt("count", 0) + 1 : 1;
+        s.edit().putLong("first", count == 1 ? now : first).putInt("count", count).commit();
+        if (count >= 3) useStock("SystemUI restarted " + count + " times in two minutes");
+    }
+
     private void touch(MotionEvent e) {
-        if (center == null) return;
+        if (center == null || stockOnly) return;
         if (e.getActionMasked() == MotionEvent.ACTION_DOWN || tracker == null) {
             if (tracker == null) tracker = VelocityTracker.obtain(); else tracker.clear();
         }
@@ -109,10 +136,13 @@ public class Hook implements IXposedHookLoadPackage {
         boolean want = prefs.getBoolean("enabled", true) && barState == 0 && !qsOpen && fraction > 0.001f;
 
         ViewGroup root = (ViewGroup) panel.getRootView();
+        shadeRoot = root;
         if (center == null || (center.getParent() != null && center.getParent() != root)) {
             // created up front so the first swipe can already be followed
             center = new Center(root.getContext(), prefs);
             center.setVisibility(View.GONE);
+            crashGuard(root.getContext());
+            if (stockOnly) return;
             ViewGroup.LayoutParams lp = new ViewGroup.LayoutParams(-1, -1);
             root.post(() -> { if (center.getParent() == null) root.addView(center, lp); });
             return;
@@ -121,7 +151,7 @@ public class Hook implements IXposedHookLoadPackage {
         center.setWanted(want);
 
         // hide every stock layer (not just the panel view) so nothing shows through
-        float alpha = center.getVisibility() == View.VISIBLE ? 0f : 1f;
+        float alpha = center.hidesStock() ? 0f : 1f;
         for (int i = 0; i < root.getChildCount(); i++) {
             View child = root.getChildAt(i);
             if (child != center && !child.getClass().getSimpleName().contains("Scrim")) child.setTransitionAlpha(alpha);

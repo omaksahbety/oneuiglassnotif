@@ -23,6 +23,8 @@ class Center extends FrameLayout {
     private final TextClock date, time;
     private final Set<String> spread = new HashSet<>();
     private final Icons icons = new Icons();
+    private final StockClock stockClock = new StockClock();
+    private final ImageView stock;
     final Backdrop backdrop = new Backdrop();
     boolean busy; // a card gesture is running: do not rebuild the list under it
     private boolean pending;
@@ -64,11 +66,21 @@ class Center extends FrameLayout {
         time = clock(92, "h:mm", "HH:mm");
         col.addView(date);
         col.addView(time);
+        stock = new ImageView(c);
+        stock.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        stock.setAdjustViewBounds(true);
+        stock.setMaxHeight(dp(170)); // big clocks shrink to fit
+        col.addView(stock, new LinearLayout.LayoutParams(-1, -2));
 
         LinearLayout header = new LinearLayout(c);
         header.setGravity(Gravity.CENTER_VERTICAL);
         header.setPadding(dp(8), dp(12), 0, dp(12));
-        header.addView(text("Notification center", 22, true, 1), new LinearLayout.LayoutParams(0, -2, 1));
+        TextView title = text("Notification center", 22, true, 1);
+        title.setOnLongClickListener(v -> {
+            Hook.useStock("long press on the title");
+            return true;
+        });
+        header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
         Card clear = new Card(c, this);
         clear.setGravity(Gravity.CENTER);
         clear.addView(text("\u2715", 15, true, 1));
@@ -80,13 +92,15 @@ class Center extends FrameLayout {
 
         list = new LinearLayout(c);
         list.setOrientation(LinearLayout.VERTICAL);
-        list.setPadding(0, 0, 0, dp(64));
+        list.setPadding(0, 0, 0, dp(100));
         scroll = new ScrollView(c);
         scroll.setVerticalScrollBarEnabled(false);
         scroll.addView(list);
         scroll.setOnScrollChangeListener((v, a, b, d, e) -> redrawGlass(list));
         col.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         addView(col, new LayoutParams(-1, -1));
+        addView(shortcut("\uD83D\uDD26", v -> torch()), corner(Gravity.BOTTOM | Gravity.START));
+        addView(shortcut("\uD83D\uDCF7", v -> camera()), corner(Gravity.BOTTOM | Gravity.END));
     }
 
     int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
@@ -142,7 +156,11 @@ class Center extends FrameLayout {
         prefs.reload();
         backdrop.load(getContext(), getResources().getDisplayMetrics().widthPixels, (int) screen(), pref("blur"));
         icons.use(getContext(), prefs.getString("iconpack", ""));
-        int v = prefs.getBoolean("clock", true) ? VISIBLE : GONE;
+        boolean clock = prefs.getBoolean("clock", true);
+        Bitmap mine = clock && prefs.getBoolean("stockclock", true) ? stockClock.snapshot(getRootView(), this) : null;
+        stock.setImageBitmap(mine);
+        stock.setVisibility(mine != null ? VISIBLE : GONE);
+        int v = clock && mine == null ? VISIBLE : GONE;
         date.setVisibility(v);
         time.setVisibility(v);
         scroll.scrollTo(0, 0);
@@ -151,7 +169,7 @@ class Center extends FrameLayout {
 
     @Override
     protected void onDraw(Canvas c) {
-        if (backdrop.sharp == null) return;
+        if (backdrop.sharp == null) { c.drawColor(0xff000000); return; }
         c.drawBitmap(backdrop.sharp, null, new Rect(0, 0, getWidth(), getHeight()), new Paint(Paint.FILTER_BITMAP_FLAG));
         c.drawColor(Color.argb(pref("dim") * 255 / 100, 0, 0, 0));
     }
@@ -211,7 +229,10 @@ class Center extends FrameLayout {
                     for (StatusBarNotification n : items) card(n, g.getKey(), 0);
                 }
             }
-        } catch (Throwable t) { XposedBridge.log(t); }
+        } catch (Throwable t) {
+            XposedBridge.log(t);
+            post(() -> Hook.useStock("drawing the list failed"));
+        }
     }
 
     private static CharSequence extra(StatusBarNotification n, String key) {
@@ -327,6 +348,40 @@ class Center extends FrameLayout {
         if (e.getActionMasked() == MotionEvent.ACTION_DOWN) getParent().requestDisallowInterceptTouchEvent(true);
         return super.dispatchTouchEvent(e);
     }
+
+    private Card shortcut(String glyph, View.OnClickListener click) {
+        Card b = new Card(getContext(), this);
+        b.setGravity(Gravity.CENTER);
+        b.addView(text(glyph, 20, false, 1));
+        b.setOnClickListener(click);
+        return b;
+    }
+
+    private LayoutParams corner(int gravity) {
+        LayoutParams lp = new LayoutParams(dp(54), dp(54), gravity);
+        lp.setMargins(dp(36), 0, dp(36), dp(34));
+        return lp;
+    }
+
+    private boolean torchOn;
+
+    private void torch() {
+        try {
+            android.hardware.camera2.CameraManager m = getContext().getSystemService(android.hardware.camera2.CameraManager.class);
+            m.setTorchMode(m.getCameraIdList()[0], !torchOn);
+            torchOn = !torchOn;
+        } catch (Exception e) { XposedBridge.log(e); }
+    }
+
+    private void camera() {
+        try {
+            getContext().startActivity(new android.content.Intent(android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK));
+            collapse();
+        } catch (Exception e) { XposedBridge.log(e); }
+    }
+
+    boolean hidesStock() { return wanted || getVisibility() == VISIBLE; }
 
     private void collapse() {
         try {
