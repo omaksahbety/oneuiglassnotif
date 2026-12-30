@@ -3,6 +3,7 @@ package com.a53.notifcenter;
 import android.service.notification.NotificationListenerService;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import de.robv.android.xposed.*;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
@@ -10,11 +11,13 @@ public class Hook implements IXposedHookLoadPackage {
     static NotificationListenerService listener;
     private Center center;
     private XSharedPreferences prefs;
-    private boolean showing;
+    private boolean showing, failed;
+    private float lastFraction = -1;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam p) {
         if (!p.packageName.equals("com.android.systemui")) return;
+        XposedBridge.log("NotifCenter: loaded in SystemUI");
         prefs = new XSharedPreferences("com.a53.notifcenter", "settings");
         String base = "com.android.systemui.";
 
@@ -32,14 +35,31 @@ public class Hook implements IXposedHookLoadPackage {
 
         try {
             Class<?> panel = XposedHelpers.findClass(base + "shade.NotificationPanelViewController", p.classLoader);
-            XC_MethodHook expand = new XC_MethodHook() {
+            // Watch the panel every frame: the expansion methods are small enough to be inlined.
+            XposedBridge.hookAllConstructors(panel, new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam m) {
-                    try { update(m.thisObject); } catch (Throwable t) { XposedBridge.log(t); }
+                    watch(m.thisObject);
                 }
+            });
+            XposedBridge.log("NotifCenter: panel hooked");
+        } catch (Throwable t) { XposedBridge.log(t); }
+    }
+
+    private void watch(Object controller) {
+        try {
+            View panel = (View) XposedHelpers.getObjectField(controller, "mView");
+            ViewTreeObserver.OnPreDrawListener frame = () -> {
+                try { update(controller); } catch (Throwable t) {
+                    if (!failed) { failed = true; XposedBridge.log(t); }
+                }
+                return true;
             };
-            for (String n : new String[]{"setExpandedHeightInternal", "updateExpandedHeight", "onBarStateChanged"}) {
-                XposedBridge.hookAllMethods(panel, n, expand);
-            }
+            panel.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+                public void onViewAttachedToWindow(View v) { v.getViewTreeObserver().addOnPreDrawListener(frame); }
+                public void onViewDetachedFromWindow(View v) {}
+            });
+            if (panel.isAttachedToWindow()) panel.getViewTreeObserver().addOnPreDrawListener(frame);
+            XposedBridge.log("NotifCenter: watching panel");
         } catch (Throwable t) { XposedBridge.log(t); }
     }
 
@@ -52,6 +72,10 @@ public class Hook implements IXposedHookLoadPackage {
         if (!showing) prefs.reload();
         // 0 = unlocked shade; lock screen keeps the stock layout
         boolean want = prefs.getBoolean("enabled", true) && barState == 0 && !qsOpen && fraction > 0.01f;
+
+        if (want == showing && fraction == lastFraction) return;
+        lastFraction = fraction;
+        XposedBridge.log("NotifCenter: show=" + want + " fraction=" + fraction + " bar=" + barState + " qs=" + qsOpen);
 
         if (want) {
             ViewGroup root = (ViewGroup) panel.getRootView();
