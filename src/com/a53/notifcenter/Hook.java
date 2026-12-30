@@ -13,6 +13,7 @@ public class Hook implements IXposedHookLoadPackage {
     private XSharedPreferences prefs;
     private boolean showing, failed;
     private float lastFraction = -1;
+    private Object split; // One UI's separate notification / quick panel helper
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam p) {
@@ -32,6 +33,12 @@ public class Hook implements IXposedHookLoadPackage {
                 XposedBridge.hookAllMethods(XposedHelpers.findClass(base + "statusbar.NotificationListener", p.classLoader), n, notif);
             } catch (Throwable t) { XposedBridge.log(t); }
         }
+
+        try {
+            XposedBridge.hookAllConstructors(XposedHelpers.findClass(base + "shade.SecPanelSplitHelper", p.classLoader), new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam m) { split = m.thisObject; }
+            });
+        } catch (Throwable t) { XposedBridge.log(t); }
 
         try {
             Class<?> panel = XposedHelpers.findClass(base + "shade.NotificationPanelViewController", p.classLoader);
@@ -68,14 +75,17 @@ public class Hook implements IXposedHookLoadPackage {
         float fraction = XposedHelpers.getFloatField(controller, "mExpandedFraction");
         int barState = XposedHelpers.getIntField(controller, "mBarState");
         Object qs = XposedHelpers.getObjectField(controller, "mQsController");
-        boolean qsOpen = (Boolean) XposedHelpers.callMethod(qs, "getExpanded");
+        // With separate panels, getExpanded() is true for both sides, so ask the split helper.
+        boolean splitOn = split != null && (Boolean) XposedHelpers.callMethod(split, "isEnabled");
+        boolean qsOpen = splitOn ? (Boolean) XposedHelpers.callMethod(split, "isQSState")
+                : (Boolean) XposedHelpers.callMethod(qs, "getExpanded");
         if (!showing) prefs.reload();
         // 0 = unlocked shade; lock screen keeps the stock layout
         boolean want = prefs.getBoolean("enabled", true) && barState == 0 && !qsOpen && fraction > 0.01f;
 
         if (want == showing && fraction == lastFraction) return;
         lastFraction = fraction;
-        XposedBridge.log("NotifCenter: show=" + want + " fraction=" + fraction + " bar=" + barState + " qs=" + qsOpen);
+        XposedBridge.log("NotifCenter: show=" + want + " fraction=" + fraction + " bar=" + barState + " qs=" + qsOpen + " split=" + splitOn);
 
         if (want) {
             ViewGroup root = (ViewGroup) panel.getRootView();
