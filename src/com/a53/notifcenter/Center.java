@@ -18,7 +18,11 @@ import java.util.*;
 
 class Center extends FrameLayout {
     private final XSharedPreferences prefs;
-    private final LinearLayout list;
+    private final LinearLayout list, col, header;
+    private View torchButton, cameraButton;
+    private final Path sheet = new Path();
+    private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private boolean revealed; // notifications rise in once the sheet has fully landed
     private final ScrollView scroll;
     private final TextClock date, time;
     private final Set<String> spread = new HashSet<>();
@@ -43,23 +47,17 @@ class Center extends FrameLayout {
         prefs = p;
         setClickable(true);
         setWillNotDraw(false);
-        setClipToOutline(true);
-        setOutlineProvider(new ViewOutlineProvider() {
-            @Override public void getOutline(View v, Outline o) {
-                int r = progress >= 0.999f ? 0 : dp(44);
-                o.setRoundRect(0, -r, v.getWidth(), v.getHeight(), r);
-            }
-        });
         spring = new Spring(new Spring.Listener() {
             public void value(float v) { place(v); }
             public void end(float v) {
+                if (v >= 1f) reveal();
                 if (v > 0) return;
                 setVisibility(GONE);
                 if (wanted && closing) collapse();
             }
         });
 
-        LinearLayout col = new LinearLayout(c);
+        col = new LinearLayout(c);
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(dp(14), dp(44), dp(14), 0);
         date = clock(19, "EEE d MMMM", "EEE d MMMM");
@@ -72,7 +70,7 @@ class Center extends FrameLayout {
         stock.setMaxHeight(dp(170)); // big clocks shrink to fit
         col.addView(stock, new LinearLayout.LayoutParams(-1, -2));
 
-        LinearLayout header = new LinearLayout(c);
+        header = new LinearLayout(c);
         header.setGravity(Gravity.CENTER_VERTICAL);
         header.setPadding(dp(8), dp(12), 0, dp(12));
         TextView title = text("Notification center", 22, true, 1);
@@ -88,19 +86,22 @@ class Center extends FrameLayout {
             if (Hook.listener != null) Hook.listener.cancelAllNotifications();
         });
         header.addView(clear, new LinearLayout.LayoutParams(dp(38), dp(38)));
-        col.addView(header);
 
         list = new LinearLayout(c);
         list.setOrientation(LinearLayout.VERTICAL);
         list.setPadding(0, 0, 0, dp(100));
+        list.setGravity(Gravity.BOTTOM);
         scroll = new ScrollView(c);
+        scroll.setFillViewport(true);
         scroll.setVerticalScrollBarEnabled(false);
         scroll.addView(list);
         scroll.setOnScrollChangeListener((v, a, b, d, e) -> redrawGlass(list));
         col.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         addView(col, new LayoutParams(-1, -1));
-        addView(shortcut("\uD83D\uDD26", v -> torch()), corner(Gravity.BOTTOM | Gravity.START));
-        addView(shortcut("\uD83D\uDCF7", v -> camera()), corner(Gravity.BOTTOM | Gravity.END));
+        torchButton = shortcut("\uD83D\uDD26", v -> torch());
+        cameraButton = shortcut("\uD83D\uDCF7", v -> camera());
+        addView(torchButton, corner(Gravity.BOTTOM | Gravity.START));
+        addView(cameraButton, corner(Gravity.BOTTOM | Gravity.END));
     }
 
     int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
@@ -112,8 +113,73 @@ class Center extends FrameLayout {
     private void place(float p) {
         progress = Math.max(0f, Math.min(1f, p));
         int h = getHeight() > 0 ? getHeight() : (int) screen();
-        setTranslationY((progress - 1f) * h);
-        invalidateOutline();
+        float edge = (progress - 1f) * h, shown = fade();
+        col.setTranslationY(edge * 0.35f);
+        col.setAlpha(shown);
+        torchButton.setTranslationY(edge); // the buttons ride the sheet's edge
+        cameraButton.setTranslationY(edge);
+        if (progress < 0.7f) { revealed = false; list.setAlpha(0f); }
+        invalidate();
+    }
+
+    /** 0 while the sheet is mostly clear, 1 once the wallpaper has fully arrived. */
+    private float fade() {
+        float t = Math.max(0f, Math.min(1f, (progress - 0.72f) / 0.28f));
+        return t * t * (3f - 2f * t);
+    }
+
+    private void reveal() {
+        if (revealed) return;
+        revealed = true;
+        list.setAlpha(1f);
+        for (int i = 0; i < list.getChildCount(); i++) {
+            View child = list.getChildAt(i);
+            child.setTranslationY(dp(90));
+            child.setAlpha(0f);
+            child.animate().translationY(0).alpha(1f).setStartDelay(i * 35L).setDuration(380)
+                    .setInterpolator(new DecelerateInterpolator(2.2f))
+                    .setUpdateListener(a -> child.invalidate());
+        }
+    }
+
+    @Override
+    protected void dispatchDraw(Canvas c) {
+        float w = getWidth(), h = getHeight(), edge = progress * h;
+        float r = progress >= 0.999f ? 0 : dp(46);
+        sheet.rewind();
+        sheet.addRoundRect(0, -r, w, edge, r, r, Path.Direction.CW);
+
+        // dim what is still below the sheet
+        c.save();
+        c.clipOutPath(sheet);
+        c.drawColor(Color.argb((int) (90 * progress), 0, 0, 0));
+        c.restore();
+
+        c.save();
+        c.clipPath(sheet);
+        int alpha = (int) (255 * fade());
+        if (backdrop.sharp == null) {
+            c.drawColor(Color.argb(alpha, 0, 0, 0));
+        } else {
+            paint.setShader(null);
+            paint.setAlpha(alpha);
+            c.drawBitmap(backdrop.sharp, null, new RectF(0, 0, w, h), paint);
+            c.drawColor(Color.argb(pref("dim") * alpha / 100, 0, 0, 0));
+        }
+        super.dispatchDraw(c);
+        c.restore();
+
+        if (progress < 0.999f && progress > 0f) { // glass lip and home bar at the leading edge
+            paint.setAlpha(255);
+            paint.setShader(new LinearGradient(0, edge - dp(34), 0, edge, 0x00ffffff, 0x40ffffff, Shader.TileMode.CLAMP));
+            c.save();
+            c.clipPath(sheet);
+            c.drawRect(0, edge - dp(34), w, edge, paint);
+            c.restore();
+            paint.setShader(null);
+            paint.setColor(0xe6ffffff);
+            c.drawRoundRect(w * 0.33f, edge - dp(13), w * 0.67f, edge - dp(8), dp(3), dp(3), paint);
+        }
     }
 
     /** The stock panel opened or closed. */
@@ -167,13 +233,6 @@ class Center extends FrameLayout {
         refresh();
     }
 
-    @Override
-    protected void onDraw(Canvas c) {
-        if (backdrop.sharp == null) { c.drawColor(0xff000000); return; }
-        c.drawBitmap(backdrop.sharp, null, new Rect(0, 0, getWidth(), getHeight()), new Paint(Paint.FILTER_BITMAP_FLAG));
-        c.drawColor(Color.argb(pref("dim") * 255 / 100, 0, 0, 0));
-    }
-
     private static void redrawGlass(ViewGroup g) {
         for (int i = 0; i < g.getChildCount(); i++) g.getChildAt(i).invalidate();
     }
@@ -209,6 +268,7 @@ class Center extends FrameLayout {
     void refresh() {
         if (busy) { pending = true; return; }
         list.removeAllViews();
+        list.addView(header);
         if (Hook.listener == null) return;
         try {
             StatusBarNotification[] all = Hook.listener.getActiveNotifications();
@@ -297,6 +357,15 @@ class Center extends FrameLayout {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
         lp.bottomMargin = dp(8);
         list.addView(card, lp);
+        if (hidden > 0) {
+            lp.bottomMargin = 0;
+            View under = new Card(c, this);
+            under.setClickable(false);
+            under.setAlpha(0.6f);
+            LinearLayout.LayoutParams peek = new LinearLayout.LayoutParams(-1, dp(11));
+            peek.setMargins(dp(14), 0, dp(14), dp(8));
+            list.addView(under, peek);
+        }
     }
 
     // swipe up from the bottom edge, or past the end of the list, to leave
