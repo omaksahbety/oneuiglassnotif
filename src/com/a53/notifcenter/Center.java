@@ -78,7 +78,7 @@ class Center extends FrameLayout {
         header = new LinearLayout(c);
         header.setGravity(Gravity.CENTER_VERTICAL);
         header.setPadding(wp(0.015f), dp(8), wp(0.008f), dp(8));
-        TextView title = sized("Notification Center", 0.048f, false, 1);
+        TextView title = sized("Notification Center", 16, false, 1);
         title.setOnLongClickListener(v -> {
             Hook.useStock("long press on the title");
             return true;
@@ -100,7 +100,8 @@ class Center extends FrameLayout {
         scroll.setFillViewport(true);
         scroll.setVerticalScrollBarEnabled(false);
         scroll.addView(list);
-        scroll.setOnScrollChangeListener((v, a, b, d, e) -> redrawGlass(list));
+        scroll.setOnScrollChangeListener((v, a, b, d, e) -> pile());
+        list.addOnLayoutChangeListener((v, a, b, d, e, f, g, h, i) -> post(this::pile));
         col.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         addView(col, new LayoutParams(-1, -1));
         torchButton = shortcut("\uD83D\uDD26", v -> torch());
@@ -113,9 +114,9 @@ class Center extends FrameLayout {
 
     int wp(float fraction) { return Math.round(getResources().getDisplayMetrics().widthPixels * fraction); }
 
-    private TextView sized(CharSequence s, float fraction, boolean bold, int lines) {
+    private TextView sized(CharSequence s, float sp, boolean bold, int lines) {
         TextView t = text(s, 14, bold, lines);
-        t.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, wp(fraction));
+        t.setTextSize(sp); // sp: follows the system font and font size
         return t;
     }
 
@@ -167,7 +168,8 @@ class Center extends FrameLayout {
             child.animate().translationY(0).alpha(child.getTag() instanceof Float ? (Float) child.getTag() : 1f)
                     .setStartDelay(head ? delay : delay + 100 + (i - 1) * 70L).setDuration(head ? 180 : 500)
                     .setInterpolator(new DecelerateInterpolator(2f))
-                    .setUpdateListener(a -> child.invalidate());
+                    .setUpdateListener(a -> child.invalidate())
+                    .withEndAction(this::pile);
         }
     }
 
@@ -265,6 +267,27 @@ class Center extends FrameLayout {
         refresh();
     }
 
+    /** Cards reaching the bottom of the expanded list tuck under each other instead of scrolling off. */
+    private void pile() {
+        boolean expanded = spreadAll || !prefs.getBoolean("stack", true);
+        float limit = scroll.getScrollY() + scroll.getHeight() - list.getPaddingBottom();
+        for (int i = 1; i < list.getChildCount(); i++) {
+            View card = list.getChildAt(i);
+            if (!expanded || card.getHeight() == 0) continue;
+            float over = Math.max(0f, card.getBottom() - limit);
+            float depth = over / card.getHeight();
+            float tucked = Math.min(depth, 2f);
+            card.setPivotX(card.getWidth() / 2f);
+            card.setPivotY(card.getHeight());
+            card.setTranslationY(-over + tucked * dp(10));
+            card.setScaleX(1f - 0.06f * tucked);
+            card.setScaleY(1f - 0.06f * tucked);
+            card.setAlpha(depth > 3f ? 0f : 1f - 0.22f * tucked);
+            card.setZ(-i);
+        }
+        redrawGlass(list);
+    }
+
     private static void redrawGlass(ViewGroup g) {
         for (int i = 0; i < g.getChildCount(); i++) g.getChildAt(i).invalidate();
     }
@@ -341,7 +364,19 @@ class Center extends FrameLayout {
         Drawable avatar = large == null ? null : large.loadDrawable(c);
         ImageView pic = new ImageView(c);
         pic.setImageDrawable(avatar != null ? avatar : app);
-        card.addView(pic, new LinearLayout.LayoutParams(wp(0.075f), wp(0.075f)));
+        FrameLayout icon = new FrameLayout(c);
+        icon.addView(pic, new LayoutParams(wp(0.085f), wp(0.085f)));
+        if (avatar != null) {
+            pic.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            pic.setClipToOutline(true);
+            pic.setOutlineProvider(new ViewOutlineProvider() {
+                @Override public void getOutline(View v, Outline o) { o.setOval(0, 0, v.getWidth(), v.getHeight()); }
+            });
+            ImageView badge = new ImageView(c);
+            badge.setImageDrawable(app);
+            icon.addView(badge, new LayoutParams(wp(0.042f), wp(0.042f), Gravity.BOTTOM | Gravity.END));
+        }
+        card.addView(icon, new LinearLayout.LayoutParams(wp(0.09f), wp(0.09f)));
 
         LinearLayout texts = new LinearLayout(c);
         texts.setOrientation(LinearLayout.VERTICAL);
@@ -351,23 +386,23 @@ class Center extends FrameLayout {
             label = c.getPackageManager().getApplicationLabel(c.getPackageManager().getApplicationInfo(label, 0)).toString();
         } catch (Exception ignored) {}
         CharSequence when = android.text.format.DateFormat.getTimeFormat(c).format(new Date(n.getPostTime()));
-        TextView source = sized(label + "  " + when, 0.031f, false, 1);
+        TextView source = sized(label + "  " + when, 11, false, 1);
         source.setVisibility(GONE);
         texts.addView(source);
         LinearLayout top = new LinearLayout(c);
         top.setGravity(Gravity.BOTTOM);
-        TextView title = sized(extra(n, Notification.EXTRA_TITLE), 0.043f, false, 1);
+        TextView title = sized(extra(n, Notification.EXTRA_TITLE), 14, false, 1);
         title.setMaxWidth(wp(0.46f));
         top.addView(title);
-        TextView time = sized(when, 0.031f, false, 1);
+        TextView time = sized(when, 11, false, 1);
         time.setPadding(wp(0.02f), 0, 0, 0);
         top.addView(time);
         texts.addView(top);
-        TextView body = sized(extra(n, Notification.EXTRA_TEXT), 0.038f, false, 2);
+        TextView body = sized(extra(n, Notification.EXTRA_TEXT), 13, false, 2);
         texts.addView(body);
         card.addView(texts, new LinearLayout.LayoutParams(0, -2, 1));
 
-        TextView chevron = sized("\u2304", 0.04f, true, 1);
+        TextView chevron = sized("\u2304", 12, true, 1);
         chevron.setGravity(Gravity.CENTER);
         android.graphics.drawable.GradientDrawable dot = new android.graphics.drawable.GradientDrawable();
         dot.setShape(android.graphics.drawable.GradientDrawable.OVAL);

@@ -66,6 +66,10 @@ final class Icons {
                 if (id != 0) return res.getDrawable(id, null);
             }
         }
+        try {
+            return (Drawable) PackageManager.class.getMethod("semGetApplicationIconForIconTray", String.class, int.class)
+                    .invoke(pm, app, 1);
+        } catch (Exception ignored) {}
         try { return pm.getApplicationIcon(app); } catch (Exception e) { return null; }
     }
 }
