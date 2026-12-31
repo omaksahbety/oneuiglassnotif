@@ -16,10 +16,10 @@ final class Lip {
           + "  float t = 1.0 + d / depth; float bend = 1.0 - sqrt(1.0 - t * t * 0.98);\n"
           + "  float2 n = (q.x >= 0.0 || q.y >= 0.0) ? sign(p) * normalize(max(q, 0.0) + 0.0001)\n"
           + "      : (q.x > q.y ? float2(sign(p.x), 0.0) : float2(0.0, sign(p.y)));\n"
-          + "  float2 o = -n * bend * depth * 1.3;\n"
-          + "  half3 col = half3(image.eval(c + o * 1.06).r, image.eval(c + o).g, image.eval(c + o * 0.94).b);\n"
+          + "  float2 o = -n * bend * depth * 0.8;\n"
+          + "  half3 col = image.eval(c + o).rgb;\n"
           + "  col += half3(smoothstep(-4.0, 0.0, d) * 0.35);\n"
-          + "  float a = smoothstep(0.0, 0.35, t);\n"
+          + "  float a = smoothstep(0.0, 0.35, t) * smoothstep(size.y - radius * 1.6, size.y - radius * 0.4, c.y);\n"
           + "  return half4(clamp(col, 0.0, 1.0) * half(a), half(a));\n"
           + "}";
 
