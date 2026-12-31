@@ -38,7 +38,7 @@ public class Settings extends Activity {
         toggle("Enabled", "enabled");
         toggle("Clock and date", "clock");
         toggle("Use my lock screen clock", "stockclock");
-        toggle("Stack by app", "stack");
+        toggle("Start stacked", "stack");
         label("Failsafe: long press the \"Notification center\" title to get the One UI panel back until SystemUI restarts.");
 
         label("Icon pack: " + name(prefs.getString("iconpack", "")));

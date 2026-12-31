@@ -118,7 +118,7 @@ public class Hook implements IXposedHookLoadPackage {
         raw.setLocation(e.getRawX(), e.getRawY());
         tracker.addMovement(raw);
         raw.recycle();
-        if (e.getActionMasked() == MotionEvent.ACTION_DOWN) return;
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN) { center.arm(); return; }
         tracker.computeCurrentVelocity(1000);
         center.finger(e.getRawY(), e.getActionMasked(), tracker.getYVelocity());
     }
