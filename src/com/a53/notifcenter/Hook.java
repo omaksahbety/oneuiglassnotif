@@ -51,6 +51,22 @@ public class Hook implements IXposedHookLoadPackage {
             });
         } catch (Throwable t) { XposedBridge.log(t); }
 
+        // Keep the home screen clear under our sheet: zero Samsung's panel blur while it is up.
+        XC_MethodHook noBlur = new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam m) {
+                if (!stockOnly && center != null && center.hidesStock() && m.args.length > 0 && m.args[0] instanceof Float) {
+                    m.args[0] = 0f;
+                }
+            }
+        };
+        String[][] blurs = {{"blur.SecQpBlurController", "doBlur"}, {"blur.ui.viewbinder.SecPanelWindowBlurBinder", "setFraction"}};
+        for (String[] b : blurs) {
+            try {
+                XposedBridge.hookAllMethods(XposedHelpers.findClass(base + b[0], p.classLoader), b[1], noBlur);
+                XposedBridge.log("NotifCenter: blur hook " + b[0]);
+            } catch (Throwable t) { XposedBridge.log(t); }
+        }
+
         try {
             XposedBridge.hookAllConstructors(XposedHelpers.findClass(base + "shade.SecPanelSplitHelper", p.classLoader), new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam m) { split = m.thisObject; }
